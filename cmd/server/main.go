@@ -135,26 +135,32 @@ func main() {
 	var isCloudDeploy bool
 	var configLoadedFromHome bool
 	var (
-		usePostgresStore     bool
-		pgStoreDSN           string
-		pgStoreSchema        string
-		pgStoreLocalPath     string
-		pgStoreInst          *store.PostgresStore
-		useGitStore          bool
-		gitStoreRemoteURL    string
-		gitStoreUser         string
-		gitStorePassword     string
-		gitStoreBranch       string
-		gitStoreLocalPath    string
-		gitStoreInst         *store.GitTokenStore
-		gitStoreRoot         string
-		useObjectStore       bool
-		objectStoreEndpoint  string
-		objectStoreAccess    string
-		objectStoreSecret    string
-		objectStoreBucket    string
-		objectStoreLocalPath string
-		objectStoreInst      *store.ObjectTokenStore
+		useMySQLStore                   bool
+		mysqlStoreDSN                   string
+		mysqlStoreLocalPath             string
+		mysqlStoreInst                  *store.MySQLStore
+		usePostgresStore                bool
+		pgStoreDSN                      string
+		pgStoreSchema                   string
+		pgStoreLocalPath                string
+		pgStoreInst                     *store.PostgresStore
+		useGitStore                     bool
+		gitStoreRemoteURL               string
+		gitStoreUser                    string
+		gitStorePassword                string
+		gitStoreBranch                  string
+		gitStoreLocalPath               string
+		gitStoreInst                    *store.GitTokenStore
+		gitStoreRoot                    string
+		useObjectStore                  bool
+		objectStoreEndpoint             string
+		objectStoreAccess               string
+		objectStoreSecret               string
+		objectStoreBucket               string
+		objectStoreRegion               string
+		objectStoreLocalPath            string
+		objectStoreSkipBucketAutoCreate bool
+		objectStoreInst                 *store.ObjectTokenStore
 	)
 
 	wd, err := os.Getwd()
@@ -181,9 +187,29 @@ func main() {
 		return "", false
 	}
 	writableBase := util.WritablePath()
+	if value, ok := lookupEnv("MYSQLSTORE_DSN", "mysqlstore_dsn"); ok {
+		useMySQLStore = true
+		mysqlStoreDSN = value
+	}
+	if useMySQLStore {
+		if value, ok := lookupEnv("MYSQLSTORE_LOCAL_PATH", "mysqlstore_local_path"); ok {
+			mysqlStoreLocalPath = value
+		}
+		if mysqlStoreLocalPath == "" {
+			if writableBase != "" {
+				mysqlStoreLocalPath = writableBase
+			} else {
+				mysqlStoreLocalPath = wd
+			}
+		}
+		usePostgresStore = false
+		useGitStore = false
+	}
 	if value, ok := lookupEnv("PGSTORE_DSN", "pgstore_dsn"); ok {
-		usePostgresStore = true
-		pgStoreDSN = value
+		if !useMySQLStore {
+			usePostgresStore = true
+			pgStoreDSN = value
+		}
 	}
 	if usePostgresStore {
 		if value, ok := lookupEnv("PGSTORE_SCHEMA", "pgstore_schema"); ok {
@@ -230,8 +256,19 @@ func main() {
 	if value, ok := lookupEnv("OBJECTSTORE_BUCKET", "objectstore_bucket"); ok {
 		objectStoreBucket = value
 	}
+	if value, ok := lookupEnv("OBJECTSTORE_REGION", "objectstore_region"); ok {
+		objectStoreRegion = value
+	}
 	if value, ok := lookupEnv("OBJECTSTORE_LOCAL_PATH", "objectstore_local_path"); ok {
 		objectStoreLocalPath = value
+	}
+	if value, ok := lookupEnv("OBJECTSTORE_CREATE_BUCKET", "objectstore_create_bucket"); ok {
+		switch strings.TrimSpace(strings.ToLower(value)) {
+		case "0", "false", "f", "no", "n", "off":
+			objectStoreSkipBucketAutoCreate = true
+		case "1", "true", "t", "yes", "y", "on":
+			objectStoreSkipBucketAutoCreate = false
+		}
 	}
 
 	// Check for cloud deploy mode only on first execution
@@ -242,7 +279,7 @@ func main() {
 	}
 
 	// Determine and load the configuration file.
-	// Prefer the Postgres store when configured, otherwise fallback to git or local files.
+	// Prefer SQL-backed stores when configured, otherwise fallback to object, git, or local files.
 	var configFilePath string
 	if strings.TrimSpace(homeAddr) != "" {
 		configLoadedFromHome = true
@@ -302,9 +339,39 @@ func main() {
 		}
 
 		// Local stores are intentionally disabled when config is loaded from home.
+		useMySQLStore = false
 		usePostgresStore = false
 		useObjectStore = false
 		useGitStore = false
+	} else if useMySQLStore {
+		if mysqlStoreLocalPath == "" {
+			mysqlStoreLocalPath = wd
+		}
+		mysqlStoreLocalPath = filepath.Join(mysqlStoreLocalPath, "mysqlstore")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		mysqlStoreInst, err = store.NewMySQLStore(ctx, store.MySQLStoreConfig{
+			DSN:      mysqlStoreDSN,
+			SpoolDir: mysqlStoreLocalPath,
+		})
+		cancel()
+		if err != nil {
+			log.Errorf("failed to initialize mysql token store: %v", err)
+			return
+		}
+		examplePath := filepath.Join(wd, "config.example.yaml")
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+		if errBootstrap := mysqlStoreInst.Bootstrap(ctx, examplePath); errBootstrap != nil {
+			cancel()
+			log.Errorf("failed to bootstrap mysql-backed config: %v", errBootstrap)
+			return
+		}
+		cancel()
+		configFilePath = mysqlStoreInst.ConfigPath()
+		cfg, err = config.LoadConfigOptional(configFilePath, isCloudDeploy)
+		if err == nil {
+			cfg.AuthDir = mysqlStoreInst.AuthDir()
+			log.Infof("mysql-backed token store enabled, workspace path: %s", mysqlStoreInst.WorkDir())
+		}
 	} else if usePostgresStore {
 		if pgStoreLocalPath == "" {
 			pgStoreLocalPath = wd
@@ -344,10 +411,12 @@ func main() {
 			}
 		}
 		objectStoreRoot := filepath.Join(objectStoreLocalPath, "objectstore")
-		resolvedEndpoint := strings.TrimSpace(objectStoreEndpoint)
+		rawEndpoint := strings.TrimSpace(objectStoreEndpoint)
+		objectS3Host := rawEndpoint
+		objectS3APIPath := ""
 		useSSL := true
-		if strings.Contains(resolvedEndpoint, "://") {
-			parsed, errParse := url.Parse(resolvedEndpoint)
+		if strings.Contains(rawEndpoint, "://") {
+			parsed, errParse := url.Parse(rawEndpoint)
 			if errParse != nil {
 				log.Errorf("failed to parse object store endpoint %q: %v", objectStoreEndpoint, errParse)
 				return
@@ -365,20 +434,33 @@ func main() {
 				log.Errorf("object store endpoint %q is missing host information", objectStoreEndpoint)
 				return
 			}
-			resolvedEndpoint = parsed.Host
+			objectS3Host = parsed.Host
 			if parsed.Path != "" && parsed.Path != "/" {
-				resolvedEndpoint = strings.TrimSuffix(parsed.Host+parsed.Path, "/")
+				objectS3APIPath = strings.Trim(strings.TrimSuffix(parsed.Path, "/"), "/")
+			}
+		} else {
+			objectS3Host, objectS3APIPath = splitObjectStoreHostAndAPIPath(rawEndpoint)
+			if objectS3Host == "" {
+				log.Errorf("object store endpoint %q is empty", objectStoreEndpoint)
+				return
 			}
 		}
-		resolvedEndpoint = strings.TrimRight(resolvedEndpoint, "/")
+		const defaultObjectStoreRegion = "ap-northeast-1"
+		objectStoreRegionResolved := strings.TrimSpace(objectStoreRegion)
+		if objectStoreRegionResolved == "" {
+			objectStoreRegionResolved = defaultObjectStoreRegion
+		}
 		objCfg := store.ObjectStoreConfig{
-			Endpoint:  resolvedEndpoint,
-			Bucket:    objectStoreBucket,
-			AccessKey: objectStoreAccess,
-			SecretKey: objectStoreSecret,
-			LocalRoot: objectStoreRoot,
-			UseSSL:    useSSL,
-			PathStyle: true,
+			Endpoint:             objectS3Host,
+			APIBasePath:          objectS3APIPath,
+			Bucket:               objectStoreBucket,
+			AccessKey:            objectStoreAccess,
+			SecretKey:            objectStoreSecret,
+			Region:               objectStoreRegionResolved,
+			LocalRoot:            objectStoreRoot,
+			UseSSL:               useSSL,
+			PathStyle:            true,
+			SkipBucketAutoCreate: objectStoreSkipBucketAutoCreate,
 		}
 		objectStoreInst, err = store.NewObjectTokenStore(objCfg)
 		if err != nil {
@@ -519,7 +601,9 @@ func main() {
 	}
 
 	// Register the shared token store once so all components use the same persistence backend.
-	if usePostgresStore {
+	if useMySQLStore {
+		sdkAuth.RegisterTokenStore(mysqlStoreInst)
+	} else if usePostgresStore {
 		sdkAuth.RegisterTokenStore(pgStoreInst)
 	} else if useObjectStore {
 		sdkAuth.RegisterTokenStore(objectStoreInst)
@@ -655,4 +739,18 @@ func main() {
 			cmd.StartService(cfg, configFilePath, password)
 		}
 	}
+}
+
+// splitObjectStoreHostAndAPIPath splits a bare "host" or "host/path/to/api" value (no URL scheme)
+// into host and API path for S3-compatible gateways such as Supabase Storage.
+func splitObjectStoreHostAndAPIPath(raw string) (host, apiPath string) {
+	raw = strings.TrimSpace(strings.TrimSuffix(raw, "/"))
+	if raw == "" {
+		return "", ""
+	}
+	idx := strings.IndexByte(raw, '/')
+	if idx < 0 {
+		return raw, ""
+	}
+	return raw[:idx], strings.Trim(raw[idx:], "/")
 }

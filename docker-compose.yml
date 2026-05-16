@@ -1,6 +1,8 @@
 services:
   cli-proxy-api:
     image: ${CLI_PROXY_IMAGE:-eceasy/cli-proxy-api:latest}
+    # linux/amd64 (x86_64) for servers and typical cloud VMs; on Apple Silicon builds use QEMU.
+    platform: linux/amd64
     pull_policy: always
     build:
       context: .

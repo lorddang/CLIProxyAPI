@@ -15,8 +15,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsthttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/misc"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -29,21 +33,29 @@ const (
 
 // ObjectStoreConfig captures configuration for the object storage-backed token store.
 type ObjectStoreConfig struct {
-	Endpoint  string
-	Bucket    string
-	AccessKey string
-	SecretKey string
-	Region    string
-	Prefix    string
-	LocalRoot string
-	UseSSL    bool
-	PathStyle bool
+	// Endpoint is the object storage host (and optional port), without URL scheme or path,
+	// e.g. "s3.amazonaws.com" or "project.storage.supabase.co".
+	Endpoint string
+	// APIBasePath is an optional path segment after the host for S3-compatible gateways
+	// (e.g. "storage/v1/s3" for Supabase). No leading or trailing slashes.
+	APIBasePath string
+	Bucket      string
+	AccessKey   string
+	SecretKey   string
+	Region      string
+	Prefix      string
+	LocalRoot   string
+	UseSSL      bool
+	PathStyle   bool
+	// SkipBucketAutoCreate, when true, never calls CreateBucket; the bucket must already exist
+	// (required on providers that disallow API bucket creation).
+	SkipBucketAutoCreate bool
 }
 
 // ObjectTokenStore persists configuration and authentication metadata using an S3-compatible object storage backend.
 // Files are mirrored to a local workspace so existing file-based flows continue to operate.
 type ObjectTokenStore struct {
-	client     *minio.Client
+	s3         *s3.Client
 	cfg        ObjectStoreConfig
 	spoolRoot  string
 	configPath string
@@ -51,9 +63,23 @@ type ObjectTokenStore struct {
 	mu         sync.Mutex
 }
 
+func computeS3BaseEndpoint(cfg ObjectStoreConfig) string {
+	scheme := "https"
+	if !cfg.UseSSL {
+		scheme = "http"
+	}
+	host := strings.TrimSuffix(strings.TrimSpace(cfg.Endpoint), "/")
+	base := scheme + "://" + host
+	if p := strings.Trim(strings.TrimSpace(cfg.APIBasePath), "/"); p != "" {
+		base = base + "/" + p
+	}
+	return strings.TrimSuffix(base, "/")
+}
+
 // NewObjectTokenStore initializes an object storage backed token store.
 func NewObjectTokenStore(cfg ObjectStoreConfig) (*ObjectTokenStore, error) {
 	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
+	cfg.APIBasePath = strings.TrimSpace(cfg.APIBasePath)
 	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
 	cfg.AccessKey = strings.TrimSpace(cfg.AccessKey)
 	cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
@@ -95,22 +121,20 @@ func NewObjectTokenStore(cfg ObjectStoreConfig) (*ObjectTokenStore, error) {
 		return nil, fmt.Errorf("object store: create auth directory: %w", err)
 	}
 
-	options := &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
-		Region: cfg.Region,
+	baseEndpoint := computeS3BaseEndpoint(cfg)
+	awsCfg := aws.Config{
+		Region:      cfg.Region,
+		Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
 	}
-	if cfg.PathStyle {
-		options.BucketLookup = minio.BucketLookupPath
-	}
-
-	client, err := minio.New(cfg.Endpoint, options)
-	if err != nil {
-		return nil, fmt.Errorf("object store: create client: %w", err)
-	}
+	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(baseEndpoint)
+		if cfg.PathStyle {
+			o.UsePathStyle = true
+		}
+	})
 
 	return &ObjectTokenStore{
-		client:     client,
+		s3:         s3Client,
 		cfg:        cfg,
 		spoolRoot:  absRoot,
 		configPath: filepath.Join(configDir, "config.yaml"),
@@ -333,37 +357,59 @@ func (s *ObjectTokenStore) PersistConfig(ctx context.Context) error {
 }
 
 func (s *ObjectTokenStore) ensureBucket(ctx context.Context) error {
-	exists, err := s.client.BucketExists(ctx, s.cfg.Bucket)
-	if err != nil {
-		return fmt.Errorf("object store: check bucket: %w", err)
-	}
-	if exists {
+	_, err := s.s3.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(s.cfg.Bucket)})
+	if err == nil {
 		return nil
 	}
-	if err = s.client.MakeBucket(ctx, s.cfg.Bucket, minio.MakeBucketOptions{Region: s.cfg.Region}); err != nil {
-		return fmt.Errorf("object store: create bucket: %w", err)
+	if !isS3NotFound(err) {
+		return fmt.Errorf("object store: check bucket: %w", err)
+	}
+	if s.cfg.SkipBucketAutoCreate {
+		return fmt.Errorf("object store: bucket %q is missing or not visible to these credentials (OBJECTSTORE_CREATE_BUCKET is false: create the bucket in the provider console, or fix endpoint/region/credentials)", s.cfg.Bucket)
+	}
+	if err = s.createBucket(ctx); err != nil {
+		return fmt.Errorf("object store: create bucket: %w (if API bucket creation is not supported, create the bucket manually and set OBJECTSTORE_CREATE_BUCKET=false)", err)
 	}
 	return nil
 }
 
+func (s *ObjectTokenStore) createBucket(ctx context.Context) error {
+	input := &s3.CreateBucketInput{Bucket: aws.String(s.cfg.Bucket)}
+	region := strings.TrimSpace(s.cfg.Region)
+	if region != "" && !strings.EqualFold(region, "us-east-1") {
+		lc := types.BucketLocationConstraint(region)
+		input.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+			LocationConstraint: lc,
+		}
+	}
+	_, err := s.s3.CreateBucket(ctx, input)
+	return err
+}
+
 func (s *ObjectTokenStore) syncConfigFromBucket(ctx context.Context, example string) error {
 	key := s.prefixedKey(objectStoreConfigKey)
-	_, err := s.client.StatObject(ctx, s.cfg.Bucket, key, minio.StatObjectOptions{})
+	_, err := s.s3.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.cfg.Bucket),
+		Key:    aws.String(key),
+	})
 	switch {
 	case err == nil:
-		object, errGet := s.client.GetObject(ctx, s.cfg.Bucket, key, minio.GetObjectOptions{})
+		out, errGet := s.s3.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(s.cfg.Bucket),
+			Key:    aws.String(key),
+		})
 		if errGet != nil {
 			return fmt.Errorf("object store: fetch config: %w", errGet)
 		}
-		defer object.Close()
-		data, errRead := io.ReadAll(object)
+		defer out.Body.Close()
+		data, errRead := io.ReadAll(out.Body)
 		if errRead != nil {
 			return fmt.Errorf("object store: read config: %w", errRead)
 		}
 		if errWrite := os.WriteFile(s.configPath, normalizeLineEndingsBytes(data), 0o600); errWrite != nil {
 			return fmt.Errorf("object store: write config: %w", errWrite)
 		}
-	case isObjectNotFound(err):
+	case isS3NotFound(err):
 		if _, statErr := os.Stat(s.configPath); errors.Is(statErr, fs.ErrNotExist) {
 			if example != "" {
 				if errCopy := misc.CopyConfigTemplate(example, s.configPath); errCopy != nil {
@@ -403,43 +449,53 @@ func (s *ObjectTokenStore) syncAuthFromBucket(ctx context.Context) error {
 	}
 
 	prefix := s.prefixedKey(objectStoreAuthPrefix + "/")
-	objectCh := s.client.ListObjects(ctx, s.cfg.Bucket, minio.ListObjectsOptions{
-		Prefix:    prefix,
-		Recursive: true,
+	paginator := s3.NewListObjectsV2Paginator(s.s3, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.cfg.Bucket),
+		Prefix: aws.String(prefix),
 	})
-	for object := range objectCh {
-		if object.Err != nil {
-			return fmt.Errorf("object store: list auth objects: %w", object.Err)
+	for paginator.HasMorePages() {
+		out, errPage := paginator.NextPage(ctx)
+		if errPage != nil {
+			return fmt.Errorf("object store: list auth objects: %w", errPage)
 		}
-		rel := strings.TrimPrefix(object.Key, prefix)
-		if rel == "" || strings.HasSuffix(rel, "/") {
-			continue
-		}
-		relPath := filepath.FromSlash(rel)
-		if filepath.IsAbs(relPath) {
-			log.WithField("key", object.Key).Warn("object store: skip auth outside mirror")
-			continue
-		}
-		cleanRel := filepath.Clean(relPath)
-		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
-			log.WithField("key", object.Key).Warn("object store: skip auth outside mirror")
-			continue
-		}
-		local := filepath.Join(s.authDir, cleanRel)
-		if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
-			return fmt.Errorf("object store: prepare auth subdir: %w", err)
-		}
-		reader, errGet := s.client.GetObject(ctx, s.cfg.Bucket, object.Key, minio.GetObjectOptions{})
-		if errGet != nil {
-			return fmt.Errorf("object store: download auth %s: %w", object.Key, errGet)
-		}
-		data, errRead := io.ReadAll(reader)
-		_ = reader.Close()
-		if errRead != nil {
-			return fmt.Errorf("object store: read auth %s: %w", object.Key, errRead)
-		}
-		if errWrite := os.WriteFile(local, data, 0o600); errWrite != nil {
-			return fmt.Errorf("object store: write auth %s: %w", local, errWrite)
+		for _, obj := range out.Contents {
+			if obj.Key == nil {
+				continue
+			}
+			objectKey := *obj.Key
+			rel := strings.TrimPrefix(objectKey, prefix)
+			if rel == "" || strings.HasSuffix(rel, "/") {
+				continue
+			}
+			relPath := filepath.FromSlash(rel)
+			if filepath.IsAbs(relPath) {
+				log.WithField("key", objectKey).Warn("object store: skip auth outside mirror")
+				continue
+			}
+			cleanRel := filepath.Clean(relPath)
+			if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
+				log.WithField("key", objectKey).Warn("object store: skip auth outside mirror")
+				continue
+			}
+			local := filepath.Join(s.authDir, cleanRel)
+			if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+				return fmt.Errorf("object store: prepare auth subdir: %w", err)
+			}
+			getOut, errGet := s.s3.GetObject(ctx, &s3.GetObjectInput{
+				Bucket: aws.String(s.cfg.Bucket),
+				Key:    aws.String(objectKey),
+			})
+			if errGet != nil {
+				return fmt.Errorf("object store: download auth %s: %w", objectKey, errGet)
+			}
+			data, errRead := io.ReadAll(getOut.Body)
+			_ = getOut.Body.Close()
+			if errRead != nil {
+				return fmt.Errorf("object store: read auth %s: %w", objectKey, errRead)
+			}
+			if errWrite := os.WriteFile(local, data, 0o600); errWrite != nil {
+				return fmt.Errorf("object store: write auth %s: %w", local, errWrite)
+			}
 		}
 	}
 	return nil
@@ -484,9 +540,12 @@ func (s *ObjectTokenStore) putObject(ctx context.Context, key string, data []byt
 		return s.deleteObject(ctx, key)
 	}
 	fullKey := s.prefixedKey(key)
-	reader := bytes.NewReader(data)
-	_, err := s.client.PutObject(ctx, s.cfg.Bucket, fullKey, reader, int64(len(data)), minio.PutObjectOptions{
-		ContentType: contentType,
+	_, err := s.s3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(s.cfg.Bucket),
+		Key:           aws.String(fullKey),
+		Body:          bytes.NewReader(data),
+		ContentLength: aws.Int64(int64(len(data))),
+		ContentType:   aws.String(contentType),
 	})
 	if err != nil {
 		return fmt.Errorf("object store: put object %s: %w", fullKey, err)
@@ -496,9 +555,12 @@ func (s *ObjectTokenStore) putObject(ctx context.Context, key string, data []byt
 
 func (s *ObjectTokenStore) deleteObject(ctx context.Context, key string) error {
 	fullKey := s.prefixedKey(key)
-	err := s.client.RemoveObject(ctx, s.cfg.Bucket, fullKey, minio.RemoveObjectOptions{})
+	_, err := s.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(s.cfg.Bucket),
+		Key:    aws.String(fullKey),
+	})
 	if err != nil {
-		if isObjectNotFound(err) {
+		if isS3NotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("object store: delete object %s: %w", fullKey, err)
@@ -616,16 +678,29 @@ func normalizeLineEndingsBytes(data []byte) []byte {
 	return bytes.ReplaceAll(replaced, []byte{'\r'}, []byte{'\n'})
 }
 
-func isObjectNotFound(err error) bool {
+func isS3NotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	resp := minio.ToErrorResponse(err)
-	if resp.StatusCode == http.StatusNotFound {
+	var re *awsthttp.ResponseError
+	if errors.As(err, &re) && re.Response != nil {
+		if re.Response.StatusCode == http.StatusNotFound {
+			return true
+		}
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound", "NoSuchBucket":
+			return true
+		}
+	}
+	var nsk *types.NotFound
+	if errors.As(err, &nsk) {
 		return true
 	}
-	switch resp.Code {
-	case "NoSuchKey", "NotFound", "NoSuchBucket":
+	var nosk *types.NoSuchKey
+	if errors.As(err, &nosk) {
 		return true
 	}
 	return false
